@@ -1,0 +1,64 @@
+<div class="gallery-container">
+    <div class="controls-panel">
+        <h2>3D Lidar Visualization</h2>
+        
+        <div class="control-group">
+            <label for="quality-preset">Quality Preset:</label>
+            <select id="quality-preset" [(ngModel)]="qualityPreset" (change)="setQualityPreset(qualityPreset)">
+                <option value="low">Low (25K points, 2.0px)</option>
+                <option value="medium">Medium (50K points, 1.5px)</option>
+                <option value="high">High (200K points, 1.2px)</option>
+                <option value="ultra">Ultra (500K points, 1.0px)</option>
+                <option value="maximum">Maximum (Unlimited, 0.5px)</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <button (click)="refreshPointCloud()">Refresh Point Cloud</button>
+        </div>
+
+        <div class="control-group">
+            <label for="file-upload">Upload OBJ File:</label>
+            <input type="file" id="file-upload" accept=".obj" (change)="onFileSelected($event)">
+            <button (click)="uploadFile()" [disabled]="!selectedFile">Upload</button>
+            <div *ngIf="uploadProgress > 0" class="progress-bar">
+                <div class="progress-fill" [style.width.%]="uploadProgress"></div>
+            </div>
+        </div>
+
+        <div class="info-group">
+            <div class="info-item">
+                <span class="info-label">FPS:</span>
+                <span class="info-value">{{ currentFps }}</span>
+            </div>
+            <div class="info-item">
+                <span class="info-label">Points:</span>
+                <span class="info-value">{{ lidar3D.length.toLocaleString() }}</span>
+            </div>
+            <div class="info-item" *ngIf="currentArea && currentRoom">
+                <span class="info-label">Room:</span>
+                <span class="info-value">{{ currentArea }}/{{ currentRoom }}</span>
+            </div>
+        </div>
+
+        <div class="control-group" *ngIf="stanfordAreas.length > 0">
+            <label for="stanford-area">Stanford Dataset Area:</label>
+            <select id="stanford-area" [(ngModel)]="selectedArea" (change)="onAreaSelected()">
+                <option value="">Select Area</option>
+                <option *ngFor="let area of stanfordAreas" [value]="area">{{ area }}</option>
+            </select>
+        </div>
+
+        <div class="control-group" *ngIf="stanfordRooms.length > 0">
+            <label for="stanford-room">Room:</label>
+            <select id="stanford-room" [(ngModel)]="selectedRoom" (change)="onRoomSelected()">
+                <option value="">Select Room</option>
+                <option *ngFor="let room of stanfordRooms" [value]="room">{{ room }}</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="canvas-container">
+        <canvas #canvas width="1200" height="800"></canvas>
+    </div>
+</div>
