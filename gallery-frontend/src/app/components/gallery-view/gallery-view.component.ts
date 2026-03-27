@@ -1,10 +1,12 @@
-import { Component, OnInit, OnDestroy, ElementRef, ViewChild } from '@angular/core';
+import { Component, OnInit, OnDestroy, ElementRef, ViewChild, NgZone } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { forkJoin, of, Subscription } from 'rxjs';
 import { catchError } from 'rxjs/operators';
 import { GalleryService } from '../../services/gallery.service';
 import { TrackingService, TrackingPath, TrackingPosition, ActiveTrack } from '../../services/tracking.service';
+import { FloorMapViewComponent } from '../../floor-map/floor-map-view.component';
+import { SolidObjectsViewComponent } from '../../solid-objects/solid-objects-view.component';
 import * as THREE from 'three';
 // @ts-ignore - Three.js examples don't have type definitions
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -104,7 +106,7 @@ interface GalleryGeometry {
 @Component({
     selector: 'app-gallery-view',
     standalone: true,
-    imports: [CommonModule, FormsModule],
+    imports: [CommonModule, FormsModule, FloorMapViewComponent, SolidObjectsViewComponent],
     templateUrl: './gallery-view.component.html',
     styleUrl: './gallery-view.component.css'
 })
@@ -126,6 +128,7 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
     private controls!: OrbitControls;
     private animationFrameId?: number;
     private pointCloud?: THREE.Points;
+    private meshObject?: THREE.Group;
     private loadedObjects: THREE.Object3D[] = [];
     private objLoader = new OBJLoader();
     private pointCloudCenter = { x: 0, y: 0, z: 0 }; // Store center offset for aligning other objects
@@ -137,10 +140,16 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
     currentRoom: string = ''; // Public for template binding - currently loaded room
     
     selectedFile?: File;
+    selectedXyzFileA?: File;
+    selectedXyzFileB?: File;
+    xyzUnits: 'mm' | 'm' = 'm';
     uploadProgress = 0;
     private trackingSubscription?: Subscription;
     private activeTrackingSubscription?: Subscription;
     
+    // View toggle: '3d' or '2d'
+    activeView: '3d' | '2d' | 'solids' = '3d';
+
     // Stanford dataset selection
     stanfordAreas: string[] = [];
     stanfordRooms: string[] = [];
@@ -149,7 +158,8 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
 
     constructor(
         private galleryService: GalleryService,
-        private trackingService: TrackingService
+        private trackingService: TrackingService,
+        private ngZone: NgZone
     ) { }
 
     ngOnInit() {
@@ -230,6 +240,10 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
             const settings = this.getQualitySettingsForPreset(this.qualityPreset);
             this.loadRoomWithQuality(this.selectedArea, this.selectedRoom, this.qualityPreset);
         }
+    }
+
+    setActiveView(view: '3d' | '2d' | 'solids') {
+        this.activeView = view;
     }
 
     ngOnDestroy() {
@@ -348,52 +362,18 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
                     // Reload with new quality settings
                     this.loadRoomWithQuality(roomInfo.area, roomInfo.room, preset);
                 } else {
-                    // Try localStorage as fallback
-                    const lastLoadedRoom = localStorage.getItem('lastLoadedRoom');
-                    if (lastLoadedRoom) {
-                        try {
-                            const roomInfo = JSON.parse(lastLoadedRoom);
-                            if (roomInfo.area && roomInfo.room) {
-                                console.log(`Using room from localStorage: ${roomInfo.area}/${roomInfo.room}`);
-                                this.currentArea = roomInfo.area;
-                                this.currentRoom = roomInfo.room;
-                                this.loadRoomWithQuality(roomInfo.area, roomInfo.room, preset);
-                                return;
-                            }
-                        } catch (e) {
-                            // Ignore parse errors
-                        }
-                    }
-                    console.warn('No room detected - quality change will only affect rendering, not point count');
-                    console.warn('Please load a room first using the script, then change quality');
-                    // Don't guess the room - just refresh rendering
+                    // API has no room (e.g. scanner/PLY upload) – do NOT load from localStorage or we overwrite uploaded data
+                    console.log('No room in API (scanner/upload data) – quality change affects rendering only');
+                    this.currentArea = '';
+                    this.currentRoom = '';
+                    localStorage.removeItem('lastLoadedRoom');
                     this.refreshPointCloud();
                 }
             },
             error: (err) => {
                 console.error('❌ Failed to get current room from API:', err);
-                console.error('Error details:', JSON.stringify(err));
-                console.error('⚠️ API endpoint /api/stanford/current-room may not be available. Please restart the API server.');
-                // Try localStorage fallback, but warn if it might be wrong
-                const lastLoadedRoom = localStorage.getItem('lastLoadedRoom');
-                if (lastLoadedRoom) {
-                    try {
-                        const roomInfo = JSON.parse(lastLoadedRoom);
-                        if (roomInfo.area && roomInfo.room) {
-                            console.log(`⚠️ Using room from localStorage (API failed): ${roomInfo.area}/${roomInfo.room}`);
-                            console.log(`⚠️ WARNING: This may be outdated. If wrong, please reload the room first.`);
-                            this.currentArea = roomInfo.area;
-                            this.currentRoom = roomInfo.room;
-                            this.loadRoomWithQuality(roomInfo.area, roomInfo.room, preset);
-                            return;
-                        }
-                    } catch (e) {
-                        console.warn('Failed to parse lastLoadedRoom:', e);
-                    }
-                }
-                // Final fallback: just refresh rendering (don't guess the room)
-                console.warn('❌ Failed to detect room - quality change will only affect rendering');
-                console.warn('Please load a room first, then change quality');
+                // Do not load from localStorage – might overwrite scanner/upload data
+                console.warn('Refreshing current point cloud only (not loading a room)');
                 this.refreshPointCloud();
             }
         });
@@ -431,9 +411,13 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
                     this.currentRoom = room;
                     localStorage.setItem('lastLoadedRoom', JSON.stringify({ area, room }));
                 }
-                // Wait a moment for API to update, then refresh
+                // Wait a moment for API to update and mesh generation, then refresh
                 setTimeout(() => {
                     this.refreshPointCloud();
+                    // Also load mesh after a bit more delay to ensure it's generated
+                    setTimeout(() => {
+                        this.loadAndRenderMesh();
+                    }, 1000);
                 }, 300);
             },
             error: (err) => {
@@ -456,20 +440,21 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
     }
     
     getQualitySettingsForPreset(preset: 'low' | 'medium' | 'high' | 'ultra' | 'maximum') {
+        // Point sizes increased to create a more "solid" appearance by overlapping slightly
         switch (preset) {
             case 'low':
-                return { downsample: 20, maxPoints: 25000, pointSize: 2.0 };
+                return { downsample: 20, maxPoints: 25000, pointSize: 6.0 }; // Larger for fewer points
             case 'medium':
-                return { downsample: 10, maxPoints: 50000, pointSize: 1.5 };
+                return { downsample: 10, maxPoints: 50000, pointSize: 4.0 };
             case 'high':
-                return { downsample: 5, maxPoints: 200000, pointSize: 1.2 };
+                return { downsample: 5, maxPoints: 200000, pointSize: 3.0 };
             case 'ultra':
-                return { downsample: 1, maxPoints: 500000, pointSize: 1.0 };
+                return { downsample: 1, maxPoints: 500000, pointSize: 2.5 };
             case 'maximum':
-                // Load ALL points: no downsampling, no limit, smallest point size for maximum density
-                return { downsample: 1, maxPoints: 0, pointSize: 0.5 };
+                // Load ALL points with larger point size to fill gaps
+                return { downsample: 1, maxPoints: 0, pointSize: 2.0 };
             default:
-                return { downsample: 1, maxPoints: 500000, pointSize: 1.0 };
+                return { downsample: 1, maxPoints: 500000, pointSize: 2.5 };
         }
     }
     
@@ -485,29 +470,17 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
                     this.currentArea = roomInfo.area;
                     this.currentRoom = roomInfo.room;
                     console.log(`✅ Detected loaded room from API: ${this.currentArea}/${this.currentRoom}`);
-                    // Store in localStorage for persistence
                     localStorage.setItem('lastLoadedRoom', JSON.stringify({ area: roomInfo.area, room: roomInfo.room }));
                 } else {
-                    console.log('No room detected from API, trying localStorage...');
-                    // Fallback to localStorage if API doesn't have room info
-                    const lastLoadedRoom = localStorage.getItem('lastLoadedRoom');
-                    if (lastLoadedRoom) {
-                        try {
-                            const roomInfo = JSON.parse(lastLoadedRoom);
-                            this.currentArea = roomInfo.area || '';
-                            this.currentRoom = roomInfo.room || '';
-                            if (this.currentArea && this.currentRoom) {
-                                console.log(`✅ Detected loaded room from localStorage: ${this.currentArea}/${this.currentRoom}`);
-                            }
-                        } catch (e) {
-                            console.warn('Failed to parse lastLoadedRoom from localStorage:', e);
-                        }
-                    }
+                    // No room in API = scanner/PLY/XYZ upload; clear stored room so we show uploaded data only
+                    console.log('No room in API – showing current point cloud (e.g. scanner/upload). Clearing stored Stanford room.');
+                    this.currentArea = '';
+                    this.currentRoom = '';
+                    localStorage.removeItem('lastLoadedRoom');
                 }
             },
             error: (err) => {
                 console.warn('Failed to get current room from API:', err);
-                // Fallback to localStorage if API doesn't have room info
                 const lastLoadedRoom = localStorage.getItem('lastLoadedRoom');
                 if (lastLoadedRoom) {
                     try {
@@ -662,30 +635,26 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
         });
     }
 
-    // Public method to refresh point cloud data
+    // Public method to refresh point cloud data – always fetches current API data; never triggers Stanford load
     refreshPointCloud() {
         console.log('=== REFRESH BUTTON CLICKED ===');
-        console.log('Refreshing point cloud data...');
-        
-        // First, check if the room has changed in the API
+        console.log('Refreshing point cloud data from API...');
+        // Fetch and display current point cloud immediately (whatever the API has – upload or Stanford)
+        this.doRefreshPointCloud();
+        // Update room label only (for display); never call loadRoomWithQuality from refresh
         this.galleryService.getCurrentRoom().subscribe({
             next: (roomInfo) => {
                 if (roomInfo && roomInfo.hasRoom && roomInfo.area && roomInfo.room) {
-                    const roomChanged = this.currentArea !== roomInfo.area || this.currentRoom !== roomInfo.room;
-                    if (roomChanged) {
-                        console.log(`🔄 Room changed detected: ${this.currentArea}/${this.currentRoom} → ${roomInfo.area}/${roomInfo.room}`);
-                        this.currentArea = roomInfo.area;
-                        this.currentRoom = roomInfo.room;
-                        localStorage.setItem('lastLoadedRoom', JSON.stringify({ area: roomInfo.area, room: roomInfo.room }));
-                    }
+                    this.currentArea = roomInfo.area;
+                    this.currentRoom = roomInfo.room;
+                    localStorage.setItem('lastLoadedRoom', JSON.stringify({ area: roomInfo.area, room: roomInfo.room }));
+                } else {
+                    this.currentArea = '';
+                    this.currentRoom = '';
+                    localStorage.removeItem('lastLoadedRoom');
                 }
-                // Continue with refresh regardless
-                this.doRefreshPointCloud();
             },
-            error: (err) => {
-                console.warn('Failed to get current room, proceeding with refresh anyway:', err);
-                this.doRefreshPointCloud();
-            }
+            error: () => { /* ignore; label may stay stale */ }
         });
     }
     
@@ -732,8 +701,37 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
         
         // Force a small delay to ensure cleanup is complete
         setTimeout(() => {
-            this.load3DLidarData();
+            // SIMPLE REFRESH: Just fetch current data from API, don't reload Stanford rooms
+            console.log('Fetching current point cloud from API...');
+            this.galleryService.getLidar3D().subscribe({
+                next: (points) => {
+                    if (!points || points.length === 0) {
+                        console.warn('No points available in API');
+                        return;
+                    }
+                    console.log(`Loaded ${points.length} points from API`);
+                    this.lidar3D = [...points];
+                    this.render3D();
+                },
+                error: (err) => {
+                    console.error('Failed to fetch point cloud:', err);
+                }
+            });
         }, 100);
+    }
+
+    /** Normalize API points to { x, y, z, ... } so 3D render works with either camelCase or PascalCase. */
+    private normalizeLidar3DPoints(points: any[]): LidarPoint3D[] {
+        return points.map((p: any) => ({
+            x: p.x ?? p.X ?? 0,
+            y: p.y ?? p.Y ?? 0,
+            z: p.z ?? p.Z ?? 0,
+            intensity: p.intensity ?? p.Intensity,
+            classification: p.classification ?? p.Classification,
+            color: p.color ?? p.Color,
+            timestamp: p.timestamp ?? p.Timestamp,
+            sensorId: p.sensorId ?? p.SensorId
+        }));
     }
 
     private render3D() {
@@ -768,6 +766,22 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
                 console.warn('Error disposing point cloud:', e);
             }
             this.pointCloud = undefined;
+        }
+
+        // Remove existing mesh
+        if (this.meshObject) {
+            this.scene.remove(this.meshObject);
+            this.meshObject.traverse((child) => {
+                if (child instanceof THREE.Mesh) {
+                    child.geometry.dispose();
+                    if (Array.isArray(child.material)) {
+                        child.material.forEach((m: THREE.Material) => m.dispose());
+                    } else if (child.material) {
+                        child.material.dispose();
+                    }
+                }
+            });
+            this.meshObject = undefined;
         }
 
         // Clear existing geometry (but keep helpers and lights)
@@ -832,8 +846,22 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
         if (this.lidar3D.length > 0) {
             console.log('Calling renderPointCloud() with', this.lidar3D.length, 'points');
             this.renderPointCloud();
+            
+            // Make sure point cloud is visible initially (will be hidden when mesh loads)
+            if (this.pointCloud !== undefined) {
+                (this.pointCloud as THREE.Points).visible = true;
+            }
+            
+            // Load and render mesh AFTER point cloud is rendered (so we have pointCloudCenter)
+            // Wait a bit to ensure point cloud is centered first
+            setTimeout(() => {
+                console.log('Loading mesh after point cloud render...');
+                this.loadAndRenderMesh();
+            }, 500);
         } else {
             console.warn('No points to render!');
+            // Still try to load mesh even if no points (might be cached)
+            this.loadAndRenderMesh();
         }
 
         // Debug: Log all objects in scene to find the blue structure
@@ -1433,31 +1461,56 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
         const pointDensity = pointCount / avgSize;
         const qualitySettings = this.getQualitySettings();
         
-        // Adaptive point size: smaller for high density, slightly larger for sparse clouds
-        // Base size from quality preset
+        // Adaptive point size: larger points to create a more "solid" surface appearance
+        // Base size from quality preset (already increased for better coverage)
         const baseSize = qualitySettings.pointSize;
-        const densityFactor = Math.min(1.0, 100000 / pointCount); // Scale down for very dense clouds
-        const sizeFactor = Math.max(0.5, Math.min(1.5, maxSize / 1000)); // Scale for room size
+        
+        // Scale based on point density - fewer points need larger points to fill gaps
+        const densityFactor = Math.max(0.8, Math.min(2.0, Math.sqrt(100000 / pointCount)));
+        
+        // Scale for room size - larger rooms need slightly larger points
+        const sizeFactor = Math.max(0.8, Math.min(1.5, maxSize / 800));
         
         // Level of Detail (LOD): Adjust point size based on camera distance
-        // When zoomed in, use smaller points for detail; when zoomed out, slightly larger for visibility
         const cameraDistance = this.camera.position.distanceTo(new THREE.Vector3(threeCenterX, threeCenterY, threeCenterZ));
-        const lodFactor = Math.max(0.8, Math.min(1.2, 1000 / cameraDistance)); // Adjust size based on distance
+        const lodFactor = Math.max(0.7, Math.min(1.3, 800 / cameraDistance));
         
-        // Final point size: 1-3px range for optimal detail
-        const pointSize = Math.max(1.0, Math.min(3.0, baseSize * densityFactor * sizeFactor * lodFactor));
+        // Final point size: 2-8px range to fill gaps while showing details
+        // Larger points create a more "solid" appearance like a mesh but still show room structure
+        const pointSize = Math.max(2.0, Math.min(8.0, baseSize * densityFactor * sizeFactor * lodFactor));
         
         console.log(`Using adaptive point size: ${pointSize.toFixed(2)} pixels for ${pointCount} points, room size: ${avgSize.toFixed(1)} cm, density: ${pointDensity.toFixed(1)} pts/cm, quality: ${this.qualityPreset}`);
 
+        // Create a circular point texture for smoother appearance
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        const ctx = canvas.getContext('2d')!;
+        
+        // Draw a soft circular gradient for smooth point blending
+        const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+        gradient.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
+        gradient.addColorStop(0.5, 'rgba(255, 255, 255, 0.9)');
+        gradient.addColorStop(0.8, 'rgba(255, 255, 255, 0.5)');
+        gradient.addColorStop(1, 'rgba(255, 255, 255, 0.0)');
+        
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, 64, 64);
+        
+        const pointTexture = new THREE.CanvasTexture(canvas);
+        pointTexture.needsUpdate = true;
+        
         const material = new THREE.PointsMaterial({
             size: pointSize,
             vertexColors: true,
             sizeAttenuation: true, // Enable so points scale with camera distance
-            alphaTest: 0.1,
-            transparent: false,
+            map: pointTexture, // Use circular texture for smoother points
+            alphaTest: 0.01, // Lower threshold for softer edges
+            transparent: true, // Enable for soft edges
             depthWrite: true,
             depthTest: true,
-            fog: false // Disable fog for clearer rendering
+            fog: false, // Disable fog for clearer rendering
+            blending: THREE.NormalBlending // Normal blending for clean overlap
         });
 
         this.pointCloud = new THREE.Points(geometry, material);
@@ -1586,6 +1639,79 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
         });
     }
 
+    onXyzFileSelected(event: Event, fileType: 'a' | 'b') {
+        const input = event.target as HTMLInputElement;
+        console.log('File selected event:', fileType, input.files);
+        if (input.files && input.files.length > 0) {
+            const file = input.files[0];
+            console.log(`File selected: ${file.name} (${file.size} bytes)`);
+            if (fileType === 'a') {
+                this.selectedXyzFileA = file;
+            } else {
+                this.selectedXyzFileB = file;
+            }
+        }
+    }
+
+    uploadXyzFiles() {
+        console.log('uploadXyzFiles() called');
+        
+        if (!this.selectedXyzFileA) {
+            console.error('No XYZ file selected');
+            return;
+        }
+
+        console.log(`Uploading file: ${this.selectedXyzFileA.name} (${this.selectedXyzFileA.size} bytes)`);
+        this.uploadProgress = 10;
+
+        this.galleryService.uploadXyzFile(this.selectedXyzFileA, this.selectedXyzFileB, { sensorId: 'rplidar', units: this.xyzUnits }).subscribe({
+            next: (response: any) => {
+                this.uploadProgress = 100;
+                console.log('✅ Scanner data uploaded:', response);
+                this.ngZone.run(() => {
+                    this.currentArea = '';
+                    this.currentRoom = '';
+                    localStorage.removeItem('lastLoadedRoom');
+                    this.lidar3D = [];
+                    if (this.pointCloud) {
+                        this.scene.remove(this.pointCloud);
+                        if (this.pointCloud.geometry) this.pointCloud.geometry.dispose();
+                        if (this.pointCloud.material) (this.pointCloud.material as THREE.Material).dispose();
+                        this.pointCloud = undefined;
+                    }
+                });
+                console.log('🔄 Refreshing point cloud after upload...');
+                setTimeout(() => {
+                    this.galleryService.getLidar3D().subscribe({
+                        next: (points) => {
+                            this.ngZone.run(() => {
+                                if (!points || points.length === 0) {
+                                    console.warn('⚠️ No points received from API after upload');
+                                    this.uploadProgress = 0;
+                                    return;
+                                }
+                                console.log(`✅ Loaded ${points.length.toLocaleString()} points from API`);
+                                this.lidar3D = this.normalizeLidar3DPoints(points);
+                                this.uploadProgress = 0;
+                                this.render3D();
+                                setTimeout(() => this.loadAndRenderMesh(), 1000);
+                            });
+                        },
+                        error: (err) => {
+                            console.error('❌ Failed to fetch point cloud after upload:', err);
+                            this.ngZone.run(() => { this.uploadProgress = 0; });
+                        }
+                    });
+                }, 300);
+            },
+            error: (error) => {
+                console.error('❌ Upload failed:', error);
+                console.error('Error details:', JSON.stringify(error));
+                this.uploadProgress = 0;
+            }
+        });
+    }
+
     private loadObjFile(filePath: string) {
         this.objLoader.load(
             filePath,
@@ -1607,6 +1733,211 @@ export class GalleryViewComponent implements OnInit, OnDestroy {
                 console.error('Error loading OBJ:', error);
             }
         );
+    }
+
+    private loadAndRenderMesh() {
+        console.log('loadAndRenderMesh() called');
+        
+        // Remove existing mesh if present
+        if (this.meshObject) {
+            console.log('Removing existing mesh');
+            this.scene.remove(this.meshObject);
+            this.meshObject.traverse((child) => {
+                if (child instanceof THREE.Mesh) {
+                    child.geometry.dispose();
+                    if (Array.isArray(child.material)) {
+                        child.material.forEach((m: THREE.Material) => m.dispose());
+                    } else if (child.material) {
+                        child.material.dispose();
+                    }
+                }
+            });
+            this.meshObject = undefined;
+        }
+
+        // Load mesh from API
+        console.log('Requesting mesh from API...');
+        this.galleryService.getMesh().subscribe({
+            next: (objContent: string) => {
+                console.log('Mesh API response received, length:', objContent?.length || 0);
+                if (!objContent || objContent.trim().length === 0) {
+                    console.log('No mesh data available (empty response)');
+                    return;
+                }
+
+                // Check if mesh has faces
+                const faceCount = (objContent.match(/^f /gm) || []).length;
+                const vertexCount = (objContent.match(/^v /gm) || []).length;
+                console.log(`Mesh OBJ: ${vertexCount} vertices, ${faceCount} faces`);
+                
+                if (faceCount === 0) {
+                    console.warn('⚠️ Mesh has no faces! Only vertices.');
+                    console.warn('This means the mesh generation failed or produced an invalid mesh.');
+                    // Keep point cloud visible if mesh has no faces
+                    if (this.pointCloud !== undefined) {
+                        (this.pointCloud as THREE.Points).visible = true;
+                    }
+                    return;
+                }
+
+                try {
+                    // Parse OBJ content
+                    const blob = new Blob([objContent], { type: 'text/plain' });
+                    const url = URL.createObjectURL(blob);
+                    console.log('Loading OBJ from blob URL...');
+                    
+                    this.objLoader.load(
+                        url,
+                        (object: THREE.Group) => {
+                            // Center the mesh using the same center as point cloud
+                            const box = new THREE.Box3().setFromObject(object);
+                            const center = box.getCenter(new THREE.Vector3());
+                            object.position.sub(center);
+                            
+                            // Parse vertex colors from OBJ content
+                            // OBJ format: v x y z r g b (colors in 0-1 range)
+                            const vertexColorsMap = new Map<number, [number, number, number]>();
+                            const lines = objContent.split('\n');
+                            let vertexIndex = 0;
+                            for (const line of lines) {
+                                const trimmed = line.trim();
+                                if (trimmed.startsWith('v ') && !trimmed.startsWith('vn ') && !trimmed.startsWith('vt ')) {
+                                    const parts = trimmed.split(/\s+/);
+                                    if (parts.length >= 7) {
+                                        // Has color: v x y z r g b
+                                        const r = parseFloat(parts[4]);
+                                        const g = parseFloat(parts[5]);
+                                        const b = parseFloat(parts[6]);
+                                        vertexColorsMap.set(vertexIndex, [r, g, b]);
+                                    } else if (parts.length >= 4) {
+                                        // No color: v x y z - use default gray
+                                        vertexColorsMap.set(vertexIndex, [0.5, 0.5, 0.5]);
+                                    }
+                                    vertexIndex++;
+                                }
+                            }
+                            
+                            // Apply smooth material to mesh and fix potential issues
+                            object.traverse((child) => {
+                                if (child instanceof THREE.Mesh) {
+                                    // Check if geometry has vertex colors from OBJLoader
+                                    let hasVertexColors = child.geometry && 
+                                        child.geometry.attributes.color && 
+                                        child.geometry.attributes.color.count > 0;
+                                    
+                                    // If OBJLoader didn't parse colors but we have them, add them manually
+                                    if (!hasVertexColors && vertexColorsMap.size > 0 && child.geometry) {
+                                        const positionAttr = child.geometry.attributes.position;
+                                        if (positionAttr) {
+                                            // Create color array - OBJLoader should preserve vertex order
+                                            const colorArray = new Float32Array(positionAttr.count * 3);
+                                            for (let i = 0; i < positionAttr.count; i++) {
+                                                if (vertexColorsMap.has(i)) {
+                                                    const [r, g, b] = vertexColorsMap.get(i)!;
+                                                    colorArray[i * 3] = r;
+                                                    colorArray[i * 3 + 1] = g;
+                                                    colorArray[i * 3 + 2] = b;
+                                                } else {
+                                                    // Use default gray if color not found
+                                                    colorArray[i * 3] = 0.5;
+                                                    colorArray[i * 3 + 1] = 0.5;
+                                                    colorArray[i * 3 + 2] = 0.5;
+                                                }
+                                            }
+                                            
+                                            child.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colorArray, 3));
+                                            hasVertexColors = true;
+                                            console.log(`✅ Manually added vertex colors to mesh (${vertexColorsMap.size} colors)`);
+                                        }
+                                    }
+                                    
+                                    // Use smooth material with lighting - enable vertex colors if available
+                                    child.material = new THREE.MeshStandardMaterial({
+                                        color: hasVertexColors ? 0xffffff : 0x888888, // White if using vertex colors, gray otherwise
+                                        flatShading: false, // Smooth shading
+                                        side: THREE.DoubleSide,
+                                        metalness: 0.1,
+                                        roughness: 0.7,
+                                        transparent: false, // Fully opaque for solid closed mesh
+                                        opacity: 1.0, // Fully opaque
+                                        wireframe: false,
+                                        vertexColors: hasVertexColors // Enable vertex colors if available
+                                    });
+                                    
+                                    // Ensure geometry is properly set up
+                                    if (child.geometry) {
+                                        child.geometry.computeVertexNormals();
+                                        
+                                        // Log color information for debugging
+                                        if (hasVertexColors) {
+                                            console.log('✅ Mesh has vertex colors enabled');
+                                            if (child.geometry.attributes.color) {
+                                                console.log(`  Color attribute count: ${child.geometry.attributes.color.count}`);
+                                            }
+                                        } else {
+                                            console.log('⚠️ Mesh has no vertex colors - using default gray');
+                                        }
+                                        
+                                        // Check if we need to flip faces (if mesh appears inside-out)
+                                        // Try computing tangents for better lighting
+                                        if (child.geometry.attributes.normal) {
+                                            // Normals are already computed
+                                        }
+                                    }
+                                    
+                                    child.castShadow = true;
+                                    child.receiveShadow = true;
+                                }
+                            });
+                            
+                            this.meshObject = object;
+                            this.scene.add(object);
+                            console.log('✅ Smooth mesh loaded and rendered');
+                            console.log('Mesh center:', center);
+                            console.log('Point cloud center:', this.pointCloudCenter);
+                            
+                            // DON'T hide point cloud - the mesh is just a supporting structure
+                            // The point cloud shows the actual room details (chairs, tables, walls)
+                            // The mesh from Delaunay triangulation is a convex surface that hides details
+                            if (this.pointCloud !== undefined) {
+                                console.log('Keeping point cloud visible - it shows room details');
+                                (this.pointCloud as THREE.Points).visible = true;
+                            }
+                            
+                            // Hide the mesh since it obscures the room details
+                            // TODO: In the future, implement proper surface reconstruction (Poisson, etc.)
+                            object.visible = false;
+                            console.log('⚠️ Hiding mesh - Delaunay triangulation creates convex surface that hides room details');
+                            
+                            // Clean up blob URL
+                            URL.revokeObjectURL(url);
+                        },
+                        undefined,
+                        (error: unknown) => {
+                            console.error('❌ Error loading mesh OBJ:', error);
+                            // Keep point cloud visible if mesh fails to load
+                            if (this.pointCloud !== undefined) {
+                                (this.pointCloud as THREE.Points).visible = true;
+                            }
+                            URL.revokeObjectURL(url);
+                        }
+                    );
+                } catch (error) {
+                    console.error('❌ Error parsing mesh:', error);
+                    // Keep point cloud visible if mesh parsing fails
+                    if (this.pointCloud !== undefined) {
+                        (this.pointCloud as THREE.Points).visible = true;
+                    }
+                }
+            },
+            error: (error) => {
+                // If mesh fails to load, keep point cloud visible
+                console.log('Mesh not available (this is OK if room not loaded yet)');
+                if (this.pointCloud !== undefined) {
+                    (this.pointCloud as THREE.Points).visible = true;
+                }
+            }
+        });
     }
 }
 

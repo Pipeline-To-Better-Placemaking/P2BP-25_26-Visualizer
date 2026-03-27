@@ -1,0 +1,3 @@
+# For generate_gallery_scan.py (art gallery scan generator)
+opencv-python>=4.5
+numpy>=1.19

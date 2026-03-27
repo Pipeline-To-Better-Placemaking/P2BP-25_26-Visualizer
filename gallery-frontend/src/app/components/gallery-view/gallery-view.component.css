@@ -7,16 +7,52 @@
 
 .controls-panel {
     width: 300px;
+    min-width: 300px;
     padding: 20px;
     background-color: #2a2a2a;
     overflow-y: auto;
     border-right: 1px solid #444;
+    position: relative;
+    z-index: 1;
 }
 
 .controls-panel h2 {
     margin-top: 0;
-    margin-bottom: 20px;
+    margin-bottom: 12px;
     font-size: 1.5em;
+    color: #ffffff;
+}
+
+/* View toggle tabs */
+.view-tabs {
+    display: flex;
+    gap: 0;
+    margin-bottom: 20px;
+    border-radius: 6px;
+    overflow: hidden;
+    border: 1px solid #555;
+}
+
+.view-tab {
+    flex: 1;
+    padding: 10px 0;
+    background-color: #3a3a3a;
+    color: #aaa;
+    border: none;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    transition: background-color 0.15s, color 0.15s;
+}
+
+.view-tab:hover {
+    background-color: #444;
+    color: #ddd;
+}
+
+.view-tab.active {
+    background-color: #4a90e2;
     color: #ffffff;
 }
 
@@ -103,9 +139,19 @@
 }
 
 .canvas-container {
-    flex: 1;
+    flex: 1 1 400px;
+    min-width: 400px;
+    min-height: 0;
     position: relative;
+    z-index: 0;
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.canvas-container > * {
+    flex: 1;
+    min-height: 0;
 }
 
 .canvas-container canvas {

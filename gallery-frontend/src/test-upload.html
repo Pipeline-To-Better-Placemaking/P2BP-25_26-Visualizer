@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Test XYZ Upload</title>
+    <style>
+        body { font-family: Arial, sans-serif; padding: 20px; background: #1a1a2e; color: white; }
+        .status { padding: 10px; margin: 10px 0; border-radius: 5px; }
+        .success { background: #155724; }
+        .error { background: #721c24; }
+        .info { background: #004085; }
+        button { padding: 10px 20px; font-size: 16px; cursor: pointer; margin: 5px; }
+        input[type="file"] { margin: 10px 0; }
+        #output { background: #0d1117; padding: 15px; border-radius: 5px; white-space: pre-wrap; max-height: 400px; overflow-y: auto; }
+        canvas { border: 1px solid #333; }
+    </style>
+</head>
+<body>
+    <h1>🧪 Test XYZ Upload (Standalone)</h1>
+    
+    <div class="status info">This page tests the API directly, bypassing Angular.</div>
+    
+    <h2>1. Test API Connection</h2>
+    <button onclick="testAPI()">Test /api/lidar/3d</button>
+    <span id="api-status"></span>
+    
+    <h2>2. Upload XYZ File</h2>
+    <input type="file" id="fileInput" accept=".xyz">
+    <button onclick="uploadFile()">Upload to API</button>
+    <span id="upload-status"></span>
+    
+    <h2>3. Render Point Cloud</h2>
+    <button onclick="renderPoints()">Render Points (2D preview)</button>
+    <canvas id="canvas" width="600" height="400"></canvas>
+    
+    <h2>Output Log</h2>
+    <div id="output"></div>
+    
+    <script>
+        const API_BASE = 'http://localhost:5067/api';
+        let pointData = [];
+        
+        function log(msg) {
+            const output = document.getElementById('output');
+            output.textContent = new Date().toLocaleTimeString() + ': ' + msg + '\n' + output.textContent;
+            console.log(msg);
+        }
+        
+        async function testAPI() {
+            log('Testing API connection...');
+            document.getElementById('api-status').textContent = '⏳ Testing...';
+            
+            try {
+                const response = await fetch(`${API_BASE}/lidar/3d`);
+                const data = await response.json();
+                pointData = data;
+                
+                log(`✅ API returned ${data.length} points`);
+                if (data.length > 0) {
+                    log(`First point: ${JSON.stringify(data[0])}`);
+                }
+                document.getElementById('api-status').textContent = `✅ ${data.length} points loaded`;
+            } catch (err) {
+                log(`❌ API Error: ${err.message}`);
+                document.getElementById('api-status').textContent = '❌ Failed';
+            }
+        }
+        
+        async function uploadFile() {
+            const fileInput = document.getElementById('fileInput');
+            const file = fileInput.files[0];
+            
+            if (!file) {
+                log('❌ No file selected!');
+                alert('Please select a file first!');
+                return;
+            }
+            
+            log(`Uploading file: ${file.name} (${file.size} bytes)...`);
+            document.getElementById('upload-status').textContent = '⏳ Uploading...';
+            
+            try {
+                const formData = new FormData();
+                formData.append('fileA', file);
+                formData.append('sensorId', 'test-upload');
+                
+                const response = await fetch(`${API_BASE}/upload/xyz`, {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                const result = await response.json();
+                log(`✅ Upload response: ${JSON.stringify(result)}`);
+                document.getElementById('upload-status').textContent = `✅ ${result.pointCount} points uploaded`;
+                
+                // Auto-fetch new data
+                await testAPI();
+                
+            } catch (err) {
+                log(`❌ Upload Error: ${err.message}`);
+                document.getElementById('upload-status').textContent = '❌ Failed: ' + err.message;
+            }
+        }
+        
+        function renderPoints() {
+            if (pointData.length === 0) {
+                log('❌ No points to render! Click "Test API" first.');
+                return;
+            }
+            
+            log(`Rendering ${pointData.length} points...`);
+            
+            const canvas = document.getElementById('canvas');
+            const ctx = canvas.getContext('2d');
+            
+            // Clear canvas
+            ctx.fillStyle = '#1a1a2e';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            // Find bounds
+            let minX = Infinity, maxX = -Infinity;
+            let minY = Infinity, maxY = -Infinity;
+            
+            for (const p of pointData) {
+                if (p.x < minX) minX = p.x;
+                if (p.x > maxX) maxX = p.x;
+                if (p.y < minY) minY = p.y;
+                if (p.y > maxY) maxY = p.y;
+            }
+            
+            const scaleX = (canvas.width - 40) / (maxX - minX);
+            const scaleY = (canvas.height - 40) / (maxY - minY);
+            const scale = Math.min(scaleX, scaleY);
+            
+            // Draw points
+            for (const p of pointData) {
+                const x = 20 + (p.x - minX) * scale;
+                const y = canvas.height - 20 - (p.y - minY) * scale;
+                
+                ctx.fillStyle = p.color || '#888888';
+                ctx.fillRect(x, y, 2, 2);
+            }
+            
+            log(`✅ Rendered ${pointData.length} points on canvas`);
+        }
+        
+        // Auto-test on load
+        window.onload = () => {
+            log('Page loaded. Testing API...');
+            testAPI();
+        };
+    </script>
+</body>
+</html>

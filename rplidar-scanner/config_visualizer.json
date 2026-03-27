@@ -1,0 +1,11 @@
+{
+  "_comment": "Configuration for RPLidar Scanner integration with P2BP-25_26-Visualizer",
+  "apiUrl": "http://localhost:5067/api",
+  "_apiUrl_note": "Change to Jetson IP address when deploying (e.g., http://192.168.1.100:5067/api)",
+  "sensorId": "rplidar-001",
+  "scansDir": "scans",
+  "autoUpload": true,
+  "_autoUpload_note": "Set to false to disable automatic upload after scan completion",
+  "deleteAfterUpload": false,
+  "_deleteAfterUpload_note": "Set to true to automatically delete .xyz files after successful upload"
+}

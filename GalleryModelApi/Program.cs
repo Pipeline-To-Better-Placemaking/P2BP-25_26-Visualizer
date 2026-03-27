@@ -1,9 +1,11 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using GalleryModelApi.Models;
 using GalleryModelApi.Services;
 using CoordinateTransformService = GalleryModelApi.Services.CoordinateTransformService;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Http.Timeouts;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.FileProviders;
 using IOPath = System.IO.Path;
 
@@ -21,10 +23,10 @@ builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
     {
-        policy.WithOrigins("http://localhost:4200", "http://127.0.0.1:4200")
+        // Allow any origin for development - scanner can upload from any IP
+        policy.AllowAnyOrigin()
               .AllowAnyMethod()
-              .AllowAnyHeader()
-              .AllowCredentials();
+              .AllowAnyHeader();
     });
 });
 
@@ -34,11 +36,20 @@ builder.Services.Configure<FormOptions>(options =>
     options.MultipartBodyLengthLimit = 104857600; // 100 MB
 });
 
+// Kestrel default MaxRequestBodySize is ~28.6 MB; allow large PLY/OBJ uploads (e.g. gallery scan)
+builder.WebHost.ConfigureKestrel(serverOptions =>
+{
+    serverOptions.Limits.MaxRequestBodySize = 104857600; // 100 MB
+});
+
 // Register services
 builder.Services.AddSingleton<PointCloudService>();
 builder.Services.AddSingleton<GeometryCalculationService>();
 builder.Services.AddSingleton<ObjParserService>();
+builder.Services.AddSingleton<XyzParserService>();
+builder.Services.AddSingleton<PlyParserService>();
 builder.Services.AddSingleton<MeshGenerationService>();
+builder.Services.AddSingleton<FastMeshService>();
 builder.Services.AddSingleton<GeometryExportService>();
 builder.Services.AddSingleton<RhinoService>();
 builder.Services.AddSingleton<GrasshopperIntegrationService>();
@@ -52,6 +63,9 @@ builder.Services.AddSingleton<StanfordDatasetParserService>(sp =>
 builder.Services.AddSingleton<CoordinateTransformService>();
 builder.Services.AddSingleton<HomographyService>();
 builder.Services.AddSingleton<TestTrackingDataGenerator>();
+builder.Services.AddSingleton<FloorPlanService>();
+builder.Services.AddSingleton<RplidarScanService>();
+builder.Services.AddControllers();
 // TrackingDataService depends on CoordinateTransformService
 builder.Services.AddSingleton<TrackingDataService>(sp =>
 {
@@ -59,6 +73,12 @@ builder.Services.AddSingleton<TrackingDataService>(sp =>
     var logger = sp.GetService<ILogger<TrackingDataService>>();
     var transformService = sp.GetRequiredService<CoordinateTransformService>();
     return new TrackingDataService(config, logger, transformService);
+});
+
+// Ensure JSON uses camelCase so frontend receives floorLevelPoints, boundaryPolygon, etc.
+builder.Services.ConfigureHttpJsonOptions(options =>
+{
+    options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
 });
 
 var app = builder.Build();
@@ -89,7 +109,10 @@ var lidarPoints2D = Enumerable.Range(0, 40).Select(i => new LidarPoint
 var pointCloudService = app.Services.GetRequiredService<PointCloudService>();
 var geometryService = app.Services.GetRequiredService<GeometryCalculationService>();
 var objParser = app.Services.GetRequiredService<ObjParserService>();
+var xyzParser = app.Services.GetRequiredService<XyzParserService>();
+var plyParser = app.Services.GetRequiredService<PlyParserService>();
 var meshService = app.Services.GetRequiredService<MeshGenerationService>();
+var fastMeshService = app.Services.GetRequiredService<FastMeshService>();
 var exportService = app.Services.GetRequiredService<GeometryExportService>();
 var rhinoService = app.Services.GetRequiredService<RhinoService>();
 var grasshopperService = app.Services.GetRequiredService<GrasshopperIntegrationService>();
@@ -101,6 +124,9 @@ var trackingService = app.Services.GetRequiredService<TrackingDataService>();
 // Track currently loaded Stanford room
 string? currentLoadedArea = null;
 string? currentLoadedRoom = null;
+
+// Store current mesh (generated automatically when room is loaded with maximum quality)
+Mesh? currentMesh = null;
 
 // Default mock 3D point cloud (used only if no real data is loaded)
 // In production, this is replaced by real lidar scan data
@@ -123,6 +149,85 @@ app.MapGet("/api/lidar", () => lidarPoints2D.Select(p => new { x = p.X, y = p.Y 
 
 // 3D lidar endpoint
 app.MapGet("/api/lidar/3d", () => lidarPoints3D);
+
+// Scanner upload endpoint - accepts points directly from scanner
+app.MapPost("/api/scanner/upload", (ScannerUploadRequest request) =>
+{
+    if (request.Points == null || request.Points.Count == 0)
+        return Results.BadRequest("No points provided");
+
+    try
+    {
+        var points = new List<LidarPoint3D>();
+        var convertFromMm = request.ConvertFromMillimeters ?? true;
+        var scaleFactor = convertFromMm ? 0.1 : 1.0; // mm to cm conversion
+
+        foreach (var point in request.Points)
+        {
+            var x = point.X * scaleFactor;
+            var y = point.Y * scaleFactor;
+            var z = point.Z * scaleFactor;
+
+            // Extract RGB values
+            int r = point.R ?? 150;
+            int g = point.G ?? 150;
+            int b = point.B ?? 150;
+
+            // Calculate intensity from RGB
+            var intensity = (r + g + b) / 3.0 / 255.0;
+            var color = $"#{r:X2}{g:X2}{b:X2}";
+
+            points.Add(new LidarPoint3D
+            {
+                X = x,
+                Y = y,
+                Z = z,
+                Intensity = point.Intensity ?? intensity,
+                Classification = 0,
+                Color = color,
+                Timestamp = DateTime.UtcNow,
+                SensorId = request.SensorId ?? "rplidar"
+            });
+        }
+
+        // Update global point cloud
+        lidarPoints3D.Clear();
+        lidarPoints3D.AddRange(points);
+
+        // Clear current room tracking
+        currentLoadedArea = null;
+        currentLoadedRoom = null;
+
+        // Generate mesh automatically using FastMeshService
+        Mesh? generatedMesh = null;
+        if (points.Count >= 3)
+        {
+            try
+            {
+                generatedMesh = fastMeshService.CreateWatertightMesh(points, targetMeshPoints: 20000);
+                currentMesh = generatedMesh;
+            }
+            catch (Exception meshEx)
+            {
+                Console.WriteLine($"Warning: Failed to generate mesh automatically: {meshEx.Message}");
+                currentMesh = null;
+            }
+        }
+
+        return Results.Ok(new
+        {
+            pointCount = points.Count,
+            meshGenerated = generatedMesh != null,
+            meshVertexCount = generatedMesh?.VertexCount ?? 0,
+            meshFaceCount = generatedMesh?.FaceCount ?? 0,
+            message = "Point cloud uploaded successfully. Use /api/lidar/3d to retrieve it."
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
 
 // Geometry calculation endpoint
 app.MapPost("/api/geometry/calculate", (List<LidarPoint3D>? points) =>
@@ -175,6 +280,236 @@ app.MapPost("/api/upload/obj", async (IFormFile file) =>
     }
 });
 
+// XYZ file upload endpoint (for RPLidar scanner or any .xyz)
+app.MapPost("/api/upload/xyz", async (IFormFile? fileA, IFormFile? fileB, [FromForm] string? sensorId, [FromForm] string? units) =>
+{
+    if (fileA == null && fileB == null)
+        return Results.BadRequest("At least one .xyz file must be uploaded");
+
+    var unitsVal = string.Equals(units, "m", StringComparison.OrdinalIgnoreCase) ? "m" : "mm";
+
+    try
+    {
+        string? filePathA = null;
+        string? filePathB = null;
+
+        if (fileA != null)
+        {
+            if (!fileA.FileName.EndsWith(".xyz", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest("File A must be an .xyz file");
+
+            var fileNameA = $"{Guid.NewGuid()}_{fileA.FileName}";
+            filePathA = IOPath.Combine(uploadsDir, fileNameA);
+            using (var stream = new FileStream(filePathA, FileMode.Create))
+            {
+                await fileA.CopyToAsync(stream);
+            }
+        }
+
+        if (fileB != null)
+        {
+            if (!fileB.FileName.EndsWith(".xyz", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest("File B must be an .xyz file");
+
+            var fileNameB = $"{Guid.NewGuid()}_{fileB.FileName}";
+            filePathB = IOPath.Combine(uploadsDir, fileNameB);
+            using (var stream = new FileStream(filePathB, FileMode.Create))
+            {
+                await fileB.CopyToAsync(stream);
+            }
+        }
+
+        var points = xyzParser.ParseXyzFiles(filePathA!, filePathB, sensorId, unitsVal);
+
+        if (points.Count == 0)
+            return Results.BadRequest("No valid points found in .xyz files");
+
+        // Update global point cloud
+        lidarPoints3D.Clear();
+        lidarPoints3D.AddRange(points);
+
+        // Clear current room tracking (this is a new scan)
+        currentLoadedArea = null;
+        currentLoadedRoom = null;
+
+        // Generate mesh automatically using FastMeshService
+        Mesh? generatedMesh = null;
+        if (points.Count >= 3)
+        {
+            try
+            {
+                generatedMesh = fastMeshService.CreateWatertightMesh(points, targetMeshPoints: 20000);
+                currentMesh = generatedMesh;
+            }
+            catch (Exception meshEx)
+            {
+                Console.WriteLine($"Warning: Failed to generate mesh automatically: {meshEx.Message}");
+                currentMesh = null;
+            }
+        }
+
+        // Clean up uploaded files
+        try
+        {
+            if (filePathA != null && File.Exists(filePathA))
+                File.Delete(filePathA);
+            if (filePathB != null && File.Exists(filePathB))
+                File.Delete(filePathB);
+        }
+        catch { /* Ignore cleanup errors */ }
+
+        return Results.Ok(new
+        {
+            pointCount = points.Count,
+            meshGenerated = generatedMesh != null,
+            meshVertexCount = generatedMesh?.VertexCount ?? 0,
+            meshFaceCount = generatedMesh?.FaceCount ?? 0,
+            message = "Point cloud loaded from .xyz files. Use /api/lidar/3d to retrieve it."
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+}).DisableAntiforgery();
+
+// Load .xyz from server Data folder (e.g. real rplidar scan files in meters)
+var dataDir = IOPath.Combine(app.Environment.ContentRootPath, "Data");
+Directory.CreateDirectory(dataDir);
+app.MapPost("/api/load-xyz-file", async (HttpRequest req) =>
+{
+    try
+    {
+        var body = await req.ReadFromJsonAsync<JsonElement>();
+        var fileName = body.TryGetProperty("fileName", out var fn) ? fn.GetString() : null;
+        var units = body.TryGetProperty("units", out var u) ? u.GetString() ?? "mm" : "mm";
+        var sensorId = body.TryGetProperty("sensorId", out var s) ? s.GetString() : null;
+
+        if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".xyz", StringComparison.OrdinalIgnoreCase))
+            return Results.BadRequest("fileName must be a non-empty .xyz filename");
+
+        if (fileName.Contains("..") || fileName.Contains(IOPath.DirectorySeparatorChar) || fileName.Contains('/'))
+            return Results.BadRequest("fileName must be a simple filename (no path segments)");
+
+        var fullPath = IOPath.Combine(dataDir, fileName);
+        if (!File.Exists(fullPath))
+            return Results.NotFound(new { error = $"File not found: {fileName}. Place .xyz files in GalleryModelApi/Data/." });
+
+        var points = xyzParser.ParseXyzFile(fullPath, sensorId, units);
+        if (points.Count == 0)
+            return Results.BadRequest("No valid points found in .xyz file");
+
+        lidarPoints3D.Clear();
+        lidarPoints3D.AddRange(points);
+        currentLoadedArea = null;
+        currentLoadedRoom = null;
+
+        Mesh? generatedMesh = null;
+        if (points.Count >= 3)
+        {
+            try
+            {
+                generatedMesh = fastMeshService.CreateWatertightMesh(points, targetMeshPoints: 20000);
+                currentMesh = generatedMesh;
+            }
+            catch (Exception meshEx)
+            {
+                Console.WriteLine($"Warning: Failed to generate mesh automatically: {meshEx.Message}");
+                currentMesh = null;
+            }
+        }
+
+        return Results.Ok(new
+        {
+            pointCount = points.Count,
+            meshGenerated = generatedMesh != null,
+            meshVertexCount = generatedMesh?.VertexCount ?? 0,
+            meshFaceCount = generatedMesh?.FaceCount ?? 0,
+            message = "Point cloud loaded from .xyz file. Use /api/lidar/3d to retrieve it."
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+// PLY file upload endpoint (for current RPLidar scanner - outputs .ply format)
+app.MapPost("/api/upload/ply", async (IFormFile file, string? sensorId) =>
+{
+    if (file == null || file.Length == 0)
+        return Results.BadRequest("No file uploaded");
+
+    if (!file.FileName.EndsWith(".ply", StringComparison.OrdinalIgnoreCase))
+        return Results.BadRequest("File must be a .ply file");
+
+    try
+    {
+        // Save uploaded file
+        var fileName = $"{Guid.NewGuid()}_{file.FileName}";
+        var filePath = IOPath.Combine(uploadsDir, fileName);
+        using (var stream = new FileStream(filePath, FileMode.Create))
+        {
+            await file.CopyToAsync(stream);
+        }
+
+        // Parse PLY file
+        var points = plyParser.ParsePlyFile(filePath, sensorId);
+
+        if (points.Count == 0)
+        {
+            // Clean up file before returning error
+            try { File.Delete(filePath); } catch { }
+            return Results.BadRequest("No valid points found in .ply file");
+        }
+
+        // Update global point cloud
+        lidarPoints3D.Clear();
+        lidarPoints3D.AddRange(points);
+
+        // Clear current room tracking (this is a new scan)
+        currentLoadedArea = null;
+        currentLoadedRoom = null;
+
+        // Generate mesh automatically using FastMeshService
+        Mesh? generatedMesh = null;
+        if (points.Count >= 3)
+        {
+            try
+            {
+                generatedMesh = fastMeshService.CreateWatertightMesh(points, targetMeshPoints: 20000);
+                currentMesh = generatedMesh;
+            }
+            catch (Exception meshEx)
+            {
+                Console.WriteLine($"Warning: Failed to generate mesh automatically: {meshEx.Message}");
+                currentMesh = null;
+            }
+        }
+
+        // Clean up uploaded file
+        try
+        {
+            if (File.Exists(filePath))
+                File.Delete(filePath);
+        }
+        catch { /* Ignore cleanup errors */ }
+
+        return Results.Ok(new
+        {
+            pointCount = points.Count,
+            meshGenerated = generatedMesh != null,
+            meshVertexCount = generatedMesh?.VertexCount ?? 0,
+            meshFaceCount = generatedMesh?.FaceCount ?? 0,
+            message = "Point cloud loaded from .ply file. Use /api/lidar/3d to retrieve it."
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+}).DisableAntiforgery();
+
 // Geometry export endpoints
 app.MapGet("/api/geometry/export/obj", () =>
 {
@@ -195,6 +530,52 @@ app.MapGet("/api/geometry/export/pointcloud/csv", () =>
     return Results.Text(csvContent, "text/csv");
 });
 
+// Rhino-compatible export formats
+app.MapGet("/api/geometry/export/pointcloud/xyz", () =>
+{
+    if (lidarPoints3D.Count == 0)
+        return Results.BadRequest("No point cloud loaded. Load a room first using /api/stanford/load-active");
+    
+    var xyzContent = exportService.ExportToXyz(lidarPoints3D);
+    return Results.Text(xyzContent, "text/plain", System.Text.Encoding.UTF8);
+});
+
+app.MapGet("/api/geometry/export/pointcloud/xyz-rgb", () =>
+{
+    if (lidarPoints3D.Count == 0)
+        return Results.BadRequest("No point cloud loaded. Load a room first using /api/stanford/load-active");
+    
+    var xyzContent = exportService.ExportToXyzRgb(lidarPoints3D);
+    return Results.Text(xyzContent, "text/plain", System.Text.Encoding.UTF8);
+});
+
+app.MapGet("/api/geometry/export/pointcloud/txt", () =>
+{
+    if (lidarPoints3D.Count == 0)
+        return Results.BadRequest("No point cloud loaded. Load a room first using /api/stanford/load-active");
+    
+    var txtContent = exportService.ExportToTxt(lidarPoints3D);
+    return Results.Text(txtContent, "text/plain", System.Text.Encoding.UTF8);
+});
+
+app.MapGet("/api/geometry/export/pointcloud/pts", () =>
+{
+    if (lidarPoints3D.Count == 0)
+        return Results.BadRequest("No point cloud loaded. Load a room first using /api/stanford/load-active");
+    
+    var ptsContent = exportService.ExportToPts(lidarPoints3D);
+    return Results.Text(ptsContent, "text/plain", System.Text.Encoding.UTF8);
+});
+
+app.MapGet("/api/geometry/export/pointcloud/ply", () =>
+{
+    if (lidarPoints3D.Count == 0)
+        return Results.BadRequest("No point cloud loaded. Load a room first using /api/stanford/load-active");
+    
+    var plyContent = exportService.ExportToPly(lidarPoints3D);
+    return Results.Text(plyContent, "text/plain", System.Text.Encoding.UTF8);
+});
+
 app.MapGet("/api/geometry/export/json", () =>
 {
     var geometry = geometryService.CalculateFullGeometry(lidarPoints3D);
@@ -202,14 +583,71 @@ app.MapGet("/api/geometry/export/json", () =>
     return Results.Text(jsonContent, "application/json");
 });
 
-// Mesh generation endpoint
-app.MapPost("/api/geometry/mesh", (List<LidarPoint3D>? points) =>
+// Mesh generation endpoint - uses FastMeshService for O(n log n) performance
+app.MapPost("/api/geometry/mesh", (MeshGenerationRequest? request) =>
 {
-    var pointsToUse = points ?? lidarPoints3D;
-    var mesh = meshService.CreateMeshFromPointCloud(pointsToUse);
-    var optimizedMesh = meshService.OptimizeMesh(mesh);
-    var objContent = meshService.ExportMeshToObj(optimizedMesh);
-    return Results.Text(objContent, "text/plain");
+    try
+    {
+        // Get parameters from request or use defaults
+        var targetMeshPoints = request?.TargetMeshPoints ?? 20000;
+        var alphaValue = request?.AlphaValue ?? 30.0;
+        var smoothingIterations = request?.SmoothingIterations ?? 5;
+        var useLegacy = request?.UseLegacy ?? false;
+        var forceRegenerate = request?.ForceRegenerate ?? false;
+        
+        // If we have a cached mesh and not forcing regeneration, use it
+        if (currentMesh != null && !useLegacy && !forceRegenerate)
+        {
+            Console.WriteLine($"Using cached mesh: {currentMesh.VertexCount} vertices, {currentMesh.FaceCount} faces");
+            var objContent = meshService.ExportMeshToObj(currentMesh);
+            return Results.Text(objContent, "text/plain");
+        }
+        
+        var pointsToUse = lidarPoints3D;
+        Console.WriteLine($"Generating mesh from {pointsToUse.Count} points...");
+        
+        if (pointsToUse.Count == 0)
+        {
+            return Results.BadRequest("No points available to generate mesh");
+        }
+        
+        Mesh mesh;
+        if (useLegacy)
+        {
+            // Use legacy slow algorithm (for comparison/debugging)
+            Console.WriteLine("Using LEGACY mesh generation (slow O(n²) algorithm)");
+            mesh = meshService.CreateMeshFromPointCloud(pointsToUse);
+            mesh = meshService.SmoothMeshLaplacian(mesh, iterations: smoothingIterations);
+            mesh = meshService.OptimizeMesh(mesh);
+        }
+        else
+        {
+            // Use new fast algorithm with MIConvexHull
+            Console.WriteLine($"Using FAST mesh generation (targetPoints={targetMeshPoints}, alpha={alphaValue})");
+            mesh = fastMeshService.CreateWatertightMesh(pointsToUse, targetMeshPoints, alphaValue, smoothingIterations);
+        }
+        
+        Console.WriteLine($"Mesh created: {mesh.VertexCount} vertices, {mesh.FaceCount} faces");
+        
+        if (mesh.FaceCount == 0)
+        {
+            Console.WriteLine("Warning: Mesh has no faces!");
+            return Results.BadRequest("Mesh generation produced no faces. Check triangulation algorithm.");
+        }
+        
+        // Cache the mesh
+        currentMesh = mesh;
+        
+        var meshObjContent = meshService.ExportMeshToObj(mesh);
+        Console.WriteLine($"Mesh exported: {meshObjContent.Length} bytes");
+        return Results.Text(meshObjContent, "text/plain");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Error generating mesh: {ex.Message}");
+        Console.WriteLine($"Stack trace: {ex.StackTrace}");
+        return Results.BadRequest($"Error generating mesh: {ex.Message}");
+    }
 });
 
 // Advanced geometry endpoints (Phase 4)
@@ -448,11 +886,33 @@ app.MapPost("/api/stanford/load-active", (LoadActiveRequest request) =>
             testDataGenerator.GenerateTestData(points, hardwarePath);
         }
         
+        // Always automatically generate watertight mesh when loading a room using FastMeshService
+        if (points.Count >= 3)
+        {
+            try
+            {
+                currentMesh = fastMeshService.CreateWatertightMesh(points, targetMeshPoints: 20000);
+            }
+            catch (Exception meshEx)
+            {
+                // Log error but don't fail room loading
+                Console.WriteLine($"Warning: Failed to generate mesh automatically: {meshEx.Message}");
+                currentMesh = null;
+            }
+        }
+        else
+        {
+            currentMesh = null;
+        }
+        
         return Results.Ok(new
         {
             area = request.Area,
             room = request.Room,
             pointCount = points.Count,
+            meshGenerated = currentMesh != null,
+            meshVertexCount = currentMesh?.VertexCount ?? 0,
+            meshFaceCount = currentMesh?.FaceCount ?? 0,
             message = "Point cloud loaded and set as active. Matching test tracking data generated. Use /api/lidar/3d to retrieve it."
         });
     }
@@ -573,9 +1033,54 @@ app.MapGet("/api/tracking/scenarios/{scenario}/homography/{camera}", (string sce
     });
 });
 
+// Floor Map: object detection from current point cloud (same data as 3D view)
+app.MapGet("/api/rplidar/from-scan", (int maxFloorPoints = 1500, int maxCeilingPoints = 800) =>
+{
+    if (lidarPoints3D.Count == 0)
+        return Results.NotFound(new { error = "No point cloud loaded. Upload a scan or load a room in the 3D view first." });
+    try
+    {
+        var scanService = app.Services.GetRequiredService<RplidarScanService>();
+        var result = scanService.ParseFromPointCloud(lidarPoints3D);
+        // Subsample floor/ceiling/walls for frontend performance (same as RplidarController.GetScan)
+        var floorSub = result.Floor.Count <= maxFloorPoints ? result.Floor : Enumerable.Range(0, maxFloorPoints)
+            .Select(i => result.Floor[(int)((double)i * result.Floor.Count / maxFloorPoints)]).ToList();
+        var ceilSub = result.Ceiling.Count <= maxCeilingPoints ? result.Ceiling : Enumerable.Range(0, maxCeilingPoints)
+            .Select(i => result.Ceiling[(int)((double)i * result.Ceiling.Count / maxCeilingPoints)]).ToList();
+        var wallSub = result.WallPoints.Count <= 3000 ? result.WallPoints : Enumerable.Range(0, 3000)
+            .Select(i => result.WallPoints[(int)((double)i * result.WallPoints.Count / 3000)]).ToList();
+        return Results.Ok(new
+        {
+            floor = floorSub.Select(p => new[] { Math.Round(p.X, 2), Math.Round(p.Y, 2) }),
+            obstacles = result.Obstacles.Select(p => new[] { Math.Round(p.X, 2), Math.Round(p.Y, 2), Math.Round(p.Z, 2) }),
+            clusterPoints = result.ClusterPoints.Select(p => new[] { Math.Round(p.X, 2), Math.Round(p.Y, 2), Math.Round(p.Z, 2) }),
+            ceiling = ceilSub.Select(p => new[] { Math.Round(p.X, 2), Math.Round(p.Y, 2) }),
+            wallPoints = wallSub.Select(p => new[] { Math.Round(p.X, 2), Math.Round(p.Y, 2) }),
+            clusters = result.Clusters,
+            meta = result.Meta
+        });
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Rplidar/from-scan] Error: {ex.Message}");
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapControllers();
+
 app.Run();
 
 // Request models
+public class MeshGenerationRequest
+{
+    public int TargetMeshPoints { get; set; } = 20000; // Points to use for mesh generation (downsampled)
+    public double AlphaValue { get; set; } = 30.0; // Alpha shape parameter (larger = removes more triangles)
+    public int SmoothingIterations { get; set; } = 5; // Laplacian smoothing iterations
+    public bool UseLegacy { get; set; } = false; // Use legacy slow algorithm for comparison
+    public bool ForceRegenerate { get; set; } = false; // Force regeneration even if mesh is cached
+}
+
 public class GenerateGeometryRequest
 {
     public double Width { get; set; }
@@ -603,4 +1108,23 @@ public class LoadActiveRequest
     public string Room { get; set; } = string.Empty;
     public int Downsample { get; set; } = 1; // No downsampling - maximum detail
     public int MaxPoints { get; set; } = 0; // No limit - load all points
+    // Note: Mesh generation is always enabled automatically when loading a room
+}
+
+public class ScannerPoint
+{
+    public double X { get; set; }
+    public double Y { get; set; }
+    public double Z { get; set; }
+    public double? Intensity { get; set; }
+    public int? R { get; set; }
+    public int? G { get; set; }
+    public int? B { get; set; }
+}
+
+public class ScannerUploadRequest
+{
+    public List<ScannerPoint> Points { get; set; } = new();
+    public string? SensorId { get; set; }
+    public bool? ConvertFromMillimeters { get; set; } // Default true
 }

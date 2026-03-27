@@ -1,0 +1,93 @@
+{
+  "floor_plan_image": "assets/art-gallery-floorplan.png",
+  "reference_length_feet": 24.67,
+  "reference_pixel_length": 200,
+  "wall_height_m": 2.4,
+  "point_density": 80,
+  "noise_mm": 2.0,
+  "include_floor": true,
+  "boundary_override_vertices_feet": [
+    [
+      0,
+      0
+    ],
+    [
+      24.67,
+      0
+    ],
+    [
+      24.67,
+      40
+    ],
+    [
+      18,
+      40
+    ],
+    [
+      18,
+      60
+    ],
+    [
+      0,
+      60
+    ]
+  ],
+  "obstacles": [
+    {
+      "type": "movable_wall",
+      "start_mm": [
+        3000,
+        8000
+      ],
+      "end_mm": [
+        3000,
+        17000
+      ],
+      "height_m": 2.2,
+      "thickness_mm": 80
+    },
+    {
+      "type": "movable_wall",
+      "start_mm": [
+        4000,
+        13500
+      ],
+      "end_mm": [
+        5400,
+        13500
+      ],
+      "height_m": 2.2,
+      "thickness_mm": 80
+    },
+    {
+      "type": "sculpture",
+      "center_mm": [
+        6000,
+        10000
+      ],
+      "width_mm": 600,
+      "depth_mm": 600,
+      "height_mm": 1400
+    },
+    {
+      "type": "sculpture",
+      "center_mm": [
+        3500,
+        15200
+      ],
+      "width_mm": 800,
+      "depth_mm": 400,
+      "height_mm": 1800
+    },
+    {
+      "type": "sculpture",
+      "center_mm": [
+        2500,
+        16500
+      ],
+      "width_mm": 500,
+      "depth_mm": 500,
+      "height_mm": 900
+    }
+  ]
+}

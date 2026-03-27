@@ -10,6 +10,7 @@
 /node_modules
 npm-debug.log
 yarn-error.log
+gallery-frontend/node_modules/
 
 # IDEs and editors
 .idea/
@@ -36,6 +37,15 @@ yarn-error.log
 /libpeerconnection.log
 testem.log
 /typings
+gallery-frontend/.angular/
+gallery-frontend/dist/
+gallery-frontend/coverage/
+
+# Python cache/artifacts
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
 
 # System files
 .DS_Store
@@ -49,6 +59,7 @@ GalleryModelApi/wwwroot/uploads/*
 
 # Stanford Dataset (large, user will add separately)
 Stanford3dDataset_v1.2_Aligned_Version/
+sample-data/
 
 # Project documentation and configuration
 P2BP-25_26-Visualizer.md

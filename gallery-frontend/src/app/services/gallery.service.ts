@@ -104,6 +104,38 @@ export class GalleryService {
     getStanfordAnnotations(area: string, room: string): Observable<string[]> {
         return this.http.get<string[]>(`${this.baseUrl}/stanford/annotations?area=${encodeURIComponent(area)}&room=${encodeURIComponent(room)}`);
     }
+
+    getMesh(): Observable<string> {
+        return this.http.post(`${this.baseUrl}/geometry/mesh`, null, { responseType: 'text' });
+    }
+
+    // Scanner/XYZ file upload methods
+    uploadXyzFile(fileA: File, fileB?: File, options?: { sensorId?: string; units?: 'mm' | 'm' }): Observable<any> {
+        const formData = new FormData();
+        formData.append('fileA', fileA);
+        if (fileB) {
+            formData.append('fileB', fileB);
+        }
+        if (options?.sensorId) {
+            formData.append('sensorId', options.sensorId);
+        }
+        if (options?.units) {
+            formData.append('units', options.units);
+        }
+        return this.http.post<any>(`${this.baseUrl}/upload/xyz`, formData, {
+            reportProgress: true,
+            observe: 'body'
+        });
+    }
+
+    uploadScannerData(points: any[], sensorId?: string): Observable<any> {
+        return this.http.post<any>(`${this.baseUrl}/scanner/upload`, {
+            Points: points,
+            SensorId: sensorId || 'rplidar',
+            ConvertFromMillimeters: true
+        });
+    }
 }
+
 
 

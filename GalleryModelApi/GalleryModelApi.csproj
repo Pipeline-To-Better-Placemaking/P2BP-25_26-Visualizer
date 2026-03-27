@@ -9,6 +9,7 @@
   <ItemGroup>
     <PackageReference Include="RhinoCommon" Version="8.0.0" />
     <PackageReference Include="AssimpNet" Version="5.0.0-beta1" />
+    <PackageReference Include="MIConvexHull" Version="1.1.19" />
   </ItemGroup>
 
 </Project>

@@ -203,30 +203,39 @@ public class TrackingDataService
 
             foreach (var pos in positionsArray)
             {
-                // Format: [frame_idx, timestamp, cx, cy, gx, gy]
+                // Format: [frame_idx, timestamp, cx, cy, gx, gy] - timestamp may be unix (number) or ISO string
                 var frameIdx = pos[0].GetInt32();
-                var timestampStr = pos[1].GetString();
                 var cx = pos[2].GetDouble();
                 var cy = pos[3].GetDouble();
                 var gx = pos[4].GetDouble();
                 var gy = pos[5].GetDouble();
 
-                if (DateTime.TryParse(timestampStr, CultureInfo.InvariantCulture, DateTimeStyles.None, out var timestamp))
+                DateTime timestamp;
+                if (pos[1].ValueKind == System.Text.Json.JsonValueKind.Number)
                 {
-                    // Transform camera coordinates to lidar space
-                    var transformed = _transformService.TransformCameraToLidar(gx, gy);
-
-                    pathPoints.Add(new PathPoint
-                    {
-                        Position = transformed,
-                        Timestamp = timestamp
-                    });
-
-                    if (startTime == null || timestamp < startTime)
-                        startTime = timestamp;
-                    if (endTime == null || timestamp > endTime)
-                        endTime = timestamp;
+                    var unixSeconds = pos[1].GetInt64();
+                    timestamp = DateTimeOffset.FromUnixTimeSeconds(unixSeconds).UtcDateTime;
                 }
+                else
+                {
+                    var timestampStr = pos[1].GetString();
+                    if (string.IsNullOrEmpty(timestampStr) || !DateTime.TryParse(timestampStr, CultureInfo.InvariantCulture, DateTimeStyles.None, out timestamp))
+                        continue;
+                }
+
+                // Transform camera coordinates to lidar space
+                var transformed = _transformService.TransformCameraToLidar(gx, gy);
+
+                pathPoints.Add(new PathPoint
+                {
+                    Position = transformed,
+                    Timestamp = timestamp
+                });
+
+                if (startTime == null || timestamp < startTime)
+                    startTime = timestamp;
+                if (endTime == null || timestamp > endTime)
+                    endTime = timestamp;
             }
 
             if (pathPoints.Count == 0)
